@@ -204,8 +204,111 @@ _check "medium"   "${MEDIUM}"   "$TRIVY_THRESHOLD_MEDIUM"   || THRESHOLD_STATUS=
 _check "low"      "${LOW}"      "$TRIVY_THRESHOLD_LOW"      || THRESHOLD_STATUS=1
 _check "total"    "${TOTAL}"    "$TRIVY_THRESHOLD_TOTAL"    || THRESHOLD_STATUS=1
 
+
+###############################################
+### SEND MI DATA IF CONFIGURED
+###############################################
+if [[ -n "${MI_SERVER:-}" ]]; then
+    logInfoMessage "MI_SERVER is set to ${MI_SERVER}. Starting MI data send process..."
+    
+    MI_REPORT="${EXEC_DIR}/trivy-mi-results.json"
+    MI_CSV="${EXEC_DIR}/trivy_mi.csv"
+    
+    # Create CSV directly from vulnerability counts (more reliable)
+    echo "Critical,High,medium,low" > "${MI_CSV}"
+    echo "${CRITICAL},${HIGH},${MEDIUM},${LOW}" >> "${MI_CSV}"
+    
+    logInfoMessage "Displaying MI Report: ${MI_CSV}"
+    echo "================================================================================"
+    python3 /opt/buildpiper/shell-functions/print_table.py "${MI_CSV}"
+    echo "================================================================================"
+    
+    # Set environment variables for MI data
+    export application="${APPLICATION_NAME}"
+    export environment="$(getProjectEnv)"
+    export service="$(getServiceName)"
+    export organization="${ORGANIZATION}"
+    export source_key="${SOURCE_KEY}"
+    export report_file_path="${REPORT_FILE_PATH}"
+    export url_detail="${URL_DETAILS}"
+
+
+    # Validate that environment variables are set before encoding
+    if [ -z "$application" ] || [ "$application" = "null" ]; then
+        logWarningMessage "Application name not set. Using default value."
+        application="unknown-app"
+    fi
+    
+    if [ -z "$environment" ] || [ "$environment" = "null" ]; then
+        logWarningMessage "Environment not set. Using default value."
+        environment="dev"
+    fi
+    
+    export base64EncodedResponse=$(encodeFileContent "${MI_CSV}")
+    export metrics=("trivy_critical" "trivy_high" "trivy_medium" "trivy_low")
+    
+    MI_SEND_STATUS=0
+    for metric in "${metrics[@]}"; do
+        export source_key="${metric}"
+        export report_file_path="${REPORT_FILE_PATH:-}"
+        
+        # Validate variables before generating MI data
+        if [ -z "$application" ] || [ -z "$environment" ] || [ -z "$service" ] || [ -z "$organization" ]; then
+            logWarningMessage "Skipping MI send for ${metric}: Required variables not set (app=${application}, env=${environment}, svc=${service}, org=${organization})"
+            add_event "send mi ${metric}" "Skipped" "Missing required variables" "Cannot send ${metric}: required environment variables not set"
+            continue
+        fi
+        
+        generateMIDataJson /opt/buildpiper/data/mi.template "${EXEC_DIR}/trivy.mi"
+        
+        logInfoMessage "Sending ${metric} data to MI server..."
+        logWarningMessage "Loading encoded data trivy.mi..."
+        
+        # Validate JSON before sending
+        if ! jq empty "${EXEC_DIR}/trivy.mi" 2>/dev/null; then
+            logErrorMessage "Invalid JSON in MI data file. Skipping send."
+            add_event "send mi ${metric}" "Failed" "Invalid JSON" "MI data JSON validation failed"
+            MI_SEND_STATUS=1
+            continue
+        fi
+        
+        cat "${EXEC_DIR}/trivy.mi"
+        
+        if ! sendMIData "${EXEC_DIR}/trivy.mi" "${MI_SERVER}"; then
+            logErrorMessage "Failed to push data for ${metric} to MI server"
+            add_event "send mi ${metric}" "Failed" "MI send error" "Failed to send ${metric} to ${MI_SERVER}"
+            MI_SEND_STATUS=1
+        else
+            logInfoMessage "Successfully sent data for ${metric}"
+            add_event "send mi ${metric}" "Successful" "MI data sent" "${metric} metrics sent to ${MI_SERVER}"
+        fi
+    done
+    
+    if [ "$MI_SEND_STATUS" -eq 0 ]; then
+        logInfoMessage "Trivy scan succeeded, and all metrics were sent to the MI server successfully!"
+    else
+        logWarningMessage "Some metrics failed to send. This is non-critical; the scan results are still valid."
+    fi
+else
+    logInfoMessage "MI_SERVER variable not set. Skipping MI data send block."
+fi
+
+
+
+
+###############################################
+### DETERMINE PIPELINE STATUS
+###############################################
+PIPELINE_STATUS=0
+
+# Trivy execution error
+if [[ "$STATUS" -gt 1 ]]; then
+    PIPELINE_STATUS=1
+fi
+
+# Threshold breach
 if [[ "$THRESHOLD_STATUS" -ne 0 ]]; then
-  STATUS=1
+    PIPELINE_STATUS=1
 fi
 
 ###############################################
@@ -215,10 +318,18 @@ FINAL_STATUS="Successful"
 FINAL_REASON="Scan completed"
 FINAL_MESSAGE="Trivy filesystem scan passed. CRITICAL=${CRITICAL:-0} HIGH=${HIGH:-0} MEDIUM=${MEDIUM:-0} LOW=${LOW:-0}"
 
-if [[ "$STATUS" -ne 0 ]]; then
-  FINAL_STATUS="failed"
-  FINAL_REASON="Threshold breached"
-  FINAL_MESSAGE="Trivy filesystem scan failed. CRITICAL=${CRITICAL:-0} HIGH=${HIGH:-0} MEDIUM=${MEDIUM:-0} LOW=${LOW:-0}"
+if [[ "$PIPELINE_STATUS" -ne 0 ]]; then
+    FINAL_STATUS="failed"
+
+    if [[ "$STATUS" -gt 1 ]]; then
+        FINAL_REASON="Trivy execution error"
+    elif [[ "$THRESHOLD_STATUS" -ne 0 ]]; then
+        FINAL_REASON="Threshold breached"
+    else
+        FINAL_REASON="Scan failed"
+    fi
+
+    FINAL_MESSAGE="Trivy filesystem scan failed. CRITICAL=${CRITICAL:-0} HIGH=${HIGH:-0} MEDIUM=${MEDIUM:-0} LOW=${LOW:-0}"
 fi
 
 ###############################################
@@ -297,26 +408,28 @@ jq -n \
 logInfoMessage "Output JSON written to ${EXEC_DIR}/${TRIVY_OUTPUT_FILE}"
 add_event "create output" "Successful" "Output file created" "Structured output written to ${TRIVY_OUTPUT_FILE}"
 
+
 ###############################################
 ### SIGNAL PASS/FAIL TO BUILDPIPER PIPELINE
 ###############################################
-if [ $STATUS -eq 0 ]; then
-  logInfoMessage "Congratulations trivy scan succeeded!!!"
-  generateOutput ${ACTIVITY_SUB_TASK_CODE} true "$FINAL_MESSAGE"
-elif [ "$VALIDATION_FAILURE_ACTION" == "FAILURE" ]; then
-    logErrorMessage "Please check trivy scan failed!!!"
+if [[ "$PIPELINE_STATUS" -eq 0 ]]; then
+    logInfoMessage "Congratulations trivy scan succeeded!!!"
+    generateOutput ${ACTIVITY_SUB_TASK_CODE} true "$FINAL_MESSAGE"
+
+elif [[ "$VALIDATION_FAILURE_ACTION" == "FAILURE" ]]; then
+    logErrorMessage "Threshold validation failed."
     generateOutput ${ACTIVITY_SUB_TASK_CODE} false "$FINAL_MESSAGE"
+    saveTaskStatus 1 ${ACTIVITY_SUB_TASK_CODE}
     exit 1
+
 else
     logWarningMessage "Trivy scan failed, but the step is configured as NON-BLOCKING (warning mode).
 
-  If you want the pipeline to FAIL on leaks:
-  - Go to job template settings
-  - Set VALIDATION_FAILURE_ACTION = FAILURE
+If you want the pipeline to FAIL:
+- Go to job template settings
+- Set VALIDATION_FAILURE_ACTION=FAILURE"
 
-  Current setting allows pipeline to continue."
-    add_event "validation mode" "Successful" "Non-blocking validation" "Scan failed but pipeline continued because VALIDATION_FAILURE_ACTION is not FAILURE"
-    generateOutput ${ACTIVITY_SUB_TASK_CODE} false "$FINAL_MESSAGE"  
+    generateOutput ${ACTIVITY_SUB_TASK_CODE} false "$FINAL_MESSAGE"
 fi
 
-saveTaskStatus ${STATUS} ${ACTIVITY_SUB_TASK_CODE}
+saveTaskStatus ${PIPELINE_STATUS} ${ACTIVITY_SUB_TASK_CODE}

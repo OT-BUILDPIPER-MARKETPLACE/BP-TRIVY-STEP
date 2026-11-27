@@ -61,12 +61,13 @@ logInfoMessage "============================"
 logInfoMessage "Start Trivy Image scanning"
 logInfoMessage "============================"
 
-export application=$APPLICATION_NAME
-export environment=$(getProjectEnv)
-export service=$(getServiceName)
-export organization=$ORGANIZATION
-export source_key=$SOURCE_KEY
-export report_file_path=$REPORT_FILE_PATH
+export application="${APPLICATION_NAME}"
+export environment="$(getProjectEnv)"
+export service="$(getServiceName)"
+export organization="${ORGANIZATION}"
+export source_key="${SOURCE_KEY}"
+export report_file_path="${REPORT_FILE_PATH}"
+export url_detail="${URL_DETAILS}"
 
 cd ${WORKSPACE}/${CODEBASE_DIR}
 
@@ -331,37 +332,63 @@ if [[ -n "${MI_SERVER:-}" ]]; then
     MI_REPORT="${EXEC_DIR}/trivy-mi-results.json"
     MI_CSV="${EXEC_DIR}/trivy_mi.csv"
     
-    trivy image -q --severity ${SCAN_SEVERITY} --exit-code 1 --format template \
-        --template '{{- $critical := 0 }}{{- $high := 0 }}{{- range . }}{{- range .Vulnerabilities }}{{- if eq .Severity "CRITICAL" }}{{- $critical = add $critical 1 }}{{- end }}{{- if eq .Severity "HIGH" }}{{- $high = add $high 1 }}{{- end }}{{- end }}{{- end }}Critical: {{ $critical }}, High: {{ $high }}' \
-        -o "${MI_REPORT}" "${IMAGE_NAME}:${IMAGE_TAG}"
+    # Create CSV directly from vulnerability counts (more reliable)
+    echo "Critical,High,medium,low" > "${MI_CSV}"
+    echo "${CRITICAL},${HIGH},${MEDIUM},${LOW}" >> "${MI_CSV}"
     
-    awk 'BEGIN { FS="[:,]"; OFS="," }
-    {
-        for (i = 1; i <= NF; i += 2) {
-            gsub(/ /, "", $i);
-            header = (header ? header OFS : "") $i;
-            value = (value ? value OFS : "") $(i+1);
-        }
-        print header > "'"${MI_CSV}"'";
-        print value >> "'"${MI_CSV}"'";
-    }' "${MI_REPORT}"
-    
-    logInfoMessage "Displaying Original Report: ${MI_CSV}"
+    logInfoMessage "Displaying MI Report: ${MI_CSV}"
     echo "================================================================================"
     python3 /opt/buildpiper/shell-functions/print_table.py "${MI_CSV}"
     echo "================================================================================"
     
+    # Set environment variables for MI data
+    export application="${APPLICATION_NAME}"
+    export environment="$(getProjectEnv)"
+    export service="$(getServiceName)"
+    export organization="${ORGANIZATION}"
+    export source_key="${SOURCE_KEY}"
+    export report_file_path="${REPORT_FILE_PATH}"
+    export url_detail="${URL_DETAILS}"
+
+    # Validate that environment variables are set before encoding
+    if [ -z "$application" ] || [ "$application" = "null" ]; then
+        logWarningMessage "Application name not set. Using default value."
+        application="unknown-app"
+    fi
+    
+    if [ -z "$environment" ] || [ "$environment" = "null" ]; then
+        logWarningMessage "Environment not set. Using default value."
+        environment="dev"
+    fi
+    
     export base64EncodedResponse=$(encodeFileContent "${MI_CSV}")
-    export metrics=("trivy_critical" "trivy_high")
+    export metrics=("trivy_critical" "trivy_high" "trivy_medium" "trivy_low")
     
     MI_SEND_STATUS=0
     for metric in "${metrics[@]}"; do
         export source_key="${metric}"
-        export report_file_path=$REPORT_FILE_PATH
+        export report_file_path="${REPORT_FILE_PATH:-}"
+        
+        # Validate variables before generating MI data
+        if [ -z "$application" ] || [ -z "$environment" ] || [ -z "$service" ] || [ -z "$organization" ]; then
+            logWarningMessage "Skipping MI send for ${metric}: Required variables not set (app=${application}, env=${environment}, svc=${service}, org=${organization})"
+            add_event "send mi ${metric}" "Skipped" "Missing required variables" "Cannot send ${metric}: required environment variables not set"
+            continue
+        fi
+        
         generateMIDataJson /opt/buildpiper/data/mi.template "${EXEC_DIR}/trivy.mi"
         
         logInfoMessage "Sending ${metric} data to MI server..."
         logWarningMessage "Loading encoded data trivy.mi..."
+        
+        # Validate JSON before sending
+        if ! jq empty "${EXEC_DIR}/trivy.mi" 2>/dev/null; then
+            logErrorMessage "Invalid JSON in MI data file. Skipping send."
+            add_event "send mi ${metric}" "Failed" "Invalid JSON" "MI data JSON validation failed"
+            MI_SEND_STATUS=1
+            continue
+        fi
+        
         cat "${EXEC_DIR}/trivy.mi"
         
         if ! sendMIData "${EXEC_DIR}/trivy.mi" "${MI_SERVER}"; then
@@ -377,11 +404,12 @@ if [[ -n "${MI_SERVER:-}" ]]; then
     if [ "$MI_SEND_STATUS" -eq 0 ]; then
         logInfoMessage "Trivy scan succeeded, and all metrics were sent to the MI server successfully!"
     else
-        logErrorMessage "Some metrics failed to send. Please check the MI server or JSON format."
+        logWarningMessage "Some metrics failed to send. This is non-critical; the scan results are still valid."
     fi
 else
-    logWarningMessage "MI_SERVER variable not set. Skipping MI data send block."
+    logInfoMessage "MI_SERVER variable not set. Skipping MI data send block."
 fi
+
 
 ###############################################
 ### DETERMINE FINAL STATUS
