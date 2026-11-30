@@ -29,9 +29,9 @@ MI_SERVER="${MI_SERVER:-${MI_SERVER_ADDRESS:-}}"
 # Image MI requires all four severity counts; do not inherit a narrower job setting.
 export SCAN_SEVERITY="LOW,MEDIUM,HIGH,CRITICAL"
 REPORT_TYPE="${REPORT_TYPE:-json}"
-# hybrid: Critical/High individual; Medium/Low legacy four-column payload.
-# single and combined remain available for backend compatibility testing.
-MI_IMAGE_PAYLOAD_MODE="${MI_IMAGE_PAYLOAD_MODE:-hybrid}"
+# MI API requires column index 2 for medium and 3 for low.
+# Force hybrid mode to prevent an older job template from selecting single mode.
+MI_IMAGE_PAYLOAD_MODE="hybrid"
 logInfoMessage "SCAN_SEVERITY=${SCAN_SEVERITY}, REPORT_TYPE=${REPORT_TYPE}, MI_IMAGE_PAYLOAD_MODE=${MI_IMAGE_PAYLOAD_MODE}"
 
 # Image-only sender: the shared sendMIData overwrites global STATUS and
@@ -51,6 +51,32 @@ sendImageMIData() {
     printf '%s\n' "Response: ${body}"
     [[ "$http_code" =~ ^2[0-9][0-9]$ ]]
 }
+
+# Use plural url_details, as in the earlier MI API payload. Preserve URL_DETAILS as a string.
+# jq escapes quotes/newlines without changing the metadata after JSON decoding.
+createWorkspaceMIPayload() {
+    local payload_file="$1" raw_path="${REPORT_FILE_PATH:-null}"
+    local path_json
+    if ! path_json=$(jq -cs 'if length == 1 then .[0] else error("expected one JSON value") end' <<< "$raw_path" 2>/dev/null); then
+        path_json=$(jq -cn --arg p "$raw_path" '$p') || return 1
+    fi
+    jq -n --arg application "$application" --arg environment "$environment" \
+        --arg service "$service" --arg organization "$organization" \
+        --arg source_key "$source_key" --arg report_data "$base64EncodedResponse" \
+        --argjson report_file_path "$path_json" --arg url_detail "$url_detail" \
+        '{application:$application,environment:$environment,service:$service,organization:$organization,
+          source_key:$source_key,report_data:$report_data,report_file_path:$report_file_path,url_details:$url_detail}' \
+        > "$payload_file"
+}
+
+logWorkspaceMetadata() {
+    if [[ -z "${url_detail//[[:space:]]/}" || "$url_detail" == null || "$url_detail" == None || "$url_detail" == '{}' ]]; then
+        logWarningMessage "URL_DETAILS is missing; MI workspace link may not be available."
+    else
+        logInfoMessage "MI workspace metadata supplied (GLOBAL_TASK_ID=${GLOBAL_TASK_ID:-NOT_SET}); sending as url_details."
+    fi
+}
+
 
 cd "${WORKSPACE}/${CODEBASE_DIR}" || exit 1
 mkdir -p reports || exit 1
@@ -160,7 +186,11 @@ fi
 # The original 'both' branch effectively ran JSON only; now it also creates HTML.
 if [[ "$SCAN_OK" == true && ( "$REPORT_TYPE" == html || "$REPORT_TYPE" == both ) ]]; then
     read -r -a format_args <<< "${FORMAT_ARG:---format template --template @/contrib/html.tpl}"
-    read -r -a output_args <<< "${OUTPUT_ARG:--o reports/trivy-img-results.html}"
+    # The legacy Dockerfile points outside reports/; normalize its default.
+    case "${OUTPUT_ARG:-}" in
+        ''|'-o trivy-img-results.html') output_args=(-o reports/trivy-img-results.html) ;;
+        *) read -r -a output_args <<< "$OUTPUT_ARG" ;;
+    esac
     HTML_EXIT_CODE=0
     [[ "$REPORT_TYPE" == html ]] && HTML_EXIT_CODE=1
     if ! trivy image -q --severity "$SCAN_SEVERITY" --exit-code "$HTML_EXIT_CODE" \
@@ -172,6 +202,7 @@ fi
 
 if [[ -n "$MI_SERVER" && "$SCAN_OK" == true ]]; then
     MI_SEND_STATUS=0
+    logWorkspaceMetadata
     logInfoMessage "Displaying MI severity counts: ${MI_CSV}"
     python3 /opt/buildpiper/shell-functions/print_table.py "$MI_CSV" || cat "$MI_CSV"
 
@@ -208,14 +239,6 @@ if [[ -n "$MI_SERVER" && "$SCAN_OK" == true ]]; then
         esac
 
         export source_key="$metric"
-        # mi.template expects a JSON value here, not an unquoted path.
-        report_file_path="${REPORT_FILE_PATH:-}"
-        if [[ -z "$report_file_path" ]]; then
-            report_file_path='""'
-        elif ! jq -e 'type == "string" or type == "object" or type == "array" or . == null or type == "number" or type == "boolean"' <<< "$report_file_path" >/dev/null 2>&1; then
-            report_file_path=$(jq -Rn --arg path "$report_file_path" '$path')
-        fi
-        export report_file_path
         if ! base64EncodedResponse=$(encodeFileContent "$PAYLOAD_CSV" | tr -d '\r\n') || [[ -z "$base64EncodedResponse" ]]; then
             logErrorMessage "Could not encode ${metric} payload."
             MI_SEND_STATUS=1
@@ -224,8 +247,8 @@ if [[ -n "$MI_SERVER" && "$SCAN_OK" == true ]]; then
 
         # Remove the previous payload so a failed template generation cannot resend it.
         rm -f trivy.mi
-        if ! generateMIDataJson /opt/buildpiper/data/mi.template trivy.mi ||
-            ! jq -e --arg key "$metric" '.source_key == $key and (.report_data | type == "string")' trivy.mi >/dev/null; then
+        if ! createWorkspaceMIPayload trivy.mi ||
+            ! jq -e --arg key "$metric" --arg meta "$url_detail" '.source_key == $key and (.report_data | type == "string") and .url_details == $meta' trivy.mi >/dev/null; then
             logErrorMessage "Invalid MI JSON or source_key for ${metric}."
             MI_SEND_STATUS=1
             continue
@@ -240,6 +263,12 @@ if [[ -n "$MI_SERVER" && "$SCAN_OK" == true ]]; then
         logInfoMessage "MI payload verified: source_key=${metric}, ${SEVERITY}=${COUNT}"
         printf '%s\n' "$DECODED"
         logInfoMessage "MI CSV selected: ${PAYLOAD_CSV}"
+        if [[ -z "${url_detail//[[:space:]]/}" || "$url_detail" == null || "$url_detail" == None || "$url_detail" == '{}' ]]; then
+            logWarningMessage "Workspace metadata empty for ${metric}; metrics will still be sent."
+        else
+            logInfoMessage "MI workspace field url_details verified for ${metric}"
+        fi
+        jq -c '{source_key, url_details, report_file_path}' trivy.mi
         if ! sendImageMIData trivy.mi "$MI_SERVER"; then
             logErrorMessage "Failed to push data for ${metric} to MI server"
             MI_SEND_STATUS=1
