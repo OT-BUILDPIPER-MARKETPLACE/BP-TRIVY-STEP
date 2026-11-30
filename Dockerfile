@@ -49,9 +49,6 @@ COPY --chown=buildpiper:buildpiper BP-BASE-SHELL-STEPS/data /opt/buildpiper/data
 # Make the build script executable
 RUN chmod +x /home/buildpiper/*.sh
 
-ADD BP-BASE-SHELL-STEPS /opt/buildpiper/shell-functions/
-ADD BP-BASE-SHELL-STEPS/data /opt/buildpiper/data
-
 # Application and organization info
 ENV APPLICATION_NAME="" \
     ORGANIZATION="" \
@@ -64,8 +61,8 @@ ENV ACTIVITY_SUB_TASK_CODE="BP-TRIVY-TASK" \
     SLEEP_DURATION="5s" \
     VALIDATION_FAILURE_ACTION="WARNING"
 
-ENV SCANNER="IMAGE" \                         
-    SCAN_SEVERITY="HIGH,CRITICAL" \
+ENV SCANNER="IMAGE" \
+    SCAN_SEVERITY="" \
     FORMAT_ARG="--format template --template @/contrib/html.tpl" \
     OUTPUT_ARG="-o reports/trivy-img-results.html"
 

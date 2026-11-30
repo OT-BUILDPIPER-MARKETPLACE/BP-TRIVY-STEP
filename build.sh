@@ -15,6 +15,14 @@ CODEBASE_LOCATION="${WORKSPACE}/${CODEBASE_DIR}"
 logInfoMessage "I'll do the scanning for $SCANNER"
 logInfoMessage "I'll generate report at [${WORKSPACE}/${CODEBASE_DIR}]"
 
+# Keep the existing default for non-image scanners. IMAGE uses all four
+# severities by default. An explicit SCAN_SEVERITY still takes precedence.
+if [[ "${SCANNER}" == "IMAGE" ]]; then
+    export SCAN_SEVERITY="${SCAN_SEVERITY:-LOW,MEDIUM,HIGH,CRITICAL}"
+else
+    export SCAN_SEVERITY="${SCAN_SEVERITY:-HIGH,CRITICAL}"
+fi
+
 case ${SCANNER} in
 
   IMAGE)
